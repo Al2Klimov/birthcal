@@ -110,8 +110,9 @@ fn handler() -> Response {
         }
     }
 
-    let mut html =
-        String::from("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><table>");
+    let mut html = String::from(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>@media (prefers-color-scheme: dark) { html { filter: invert(1); } }</style></head><body><table>",
+    );
 
     for ((month, day, year, name), (url, label)) in urls_by_mdy_name {
         html.push_str("<tr><td>");
