@@ -1,0 +1,25 @@
+{ lib, rustPlatform, pkg-config, aws-lc }:
+
+let
+  cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+in
+rustPlatform.buildRustPackage {
+  pname = cargoToml.package.name;
+  version = cargoToml.package.version;
+
+  src = builtins.path {
+    path = ./.;
+    name = "source";
+    filter = path: type: baseNameOf path != ".git" && baseNameOf path != "target";
+  };
+
+  cargoLock.lockFile = ./Cargo.lock;
+
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [ aws-lc ];
+
+  meta = {
+    license = lib.licenses.agpl3Only;
+    mainProgram = "birthcal";
+  };
+}
