@@ -1,4 +1,4 @@
-{ lib, rustPlatform, pkg-config, aws-lc }:
+{ lib, rustPlatform, pkg-config, curl }:
 
 let
   cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
@@ -15,8 +15,8 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ./Cargo.lock;
 
-  nativeBuildInputs = [ pkg-config ];
-  buildInputs = [ aws-lc ];
+  nativeBuildInputs = [ pkg-config rustPlatform.bindgenHook ];
+  buildInputs = [ curl ];
 
   meta = {
     license = lib.licenses.agpl3Only;
