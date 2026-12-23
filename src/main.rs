@@ -26,7 +26,7 @@ fn main() {
 
     write!(
         out,
-        "Status: {}\r\nContent-Type: text/html\r\n\r\n{}",
+        "Status: {}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{}",
         resp.status, resp.body
     )
     .and_then(|()| out.flush())
@@ -110,7 +110,8 @@ fn handler() -> Response {
         }
     }
 
-    let mut html = String::from("<!DOCTYPE html><html><body><table>");
+    let mut html =
+        String::from("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><table>");
 
     for ((month, day, year, name), (url, label)) in urls_by_mdy_name {
         html.push_str("<tr><td>");
