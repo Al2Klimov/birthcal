@@ -1,26 +1,60 @@
-#![recursion_limit = "512"]
-
 mod cli;
+mod curl;
+mod http;
+mod vcard;
 
 use crate::cli::EnvError;
-use cgi::{Request, Response, empty_response, handle, html_response};
-use html::root::Html;
-use html::tables::builders::TableCellBuilder;
-use ical::parser::Component;
-use ical::parser::vcard::component::VcardContact;
-use percent_encoding_rfc3986::{NON_ALPHANUMERIC, utf8_percent_encode};
-use regex::{Captures, Regex};
 use std::collections::BTreeMap;
-use std::io::BufReader;
-use std::str::FromStr;
+use std::fmt::Write as _;
+use std::io::Write as _;
 
-fn main() {
-    handle(handler)
+struct Response {
+    status: u16,
+    body: String,
 }
 
-fn handler(_: Request) -> Response {
-    let yyyymmdd = Regex::new(r"\A(--|[0-9]{4})([0-9]{2})([0-9]{2})\z").unwrap();
+fn empty_response(status: u16) -> Response {
+    Response {
+        status,
+        body: String::new(),
+    }
+}
 
+fn main() {
+    let resp = handler();
+    let mut out = std::io::stdout().lock();
+
+    write!(
+        out,
+        "Status: {}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{}",
+        resp.status, resp.body
+    )
+    .and_then(|()| out.flush())
+    .unwrap();
+}
+
+/// Parses (--|YYYY)MMDD into (month, day, year), with year -1 if unknown.
+fn parse_birthday(s: &str) -> Option<(u8, u8, i16)> {
+    let (year, md) = match s.strip_prefix("--") {
+        Some(md) => (-1, md),
+        None if s.len() > 4 && s.is_char_boundary(4) => {
+            let (y, md) = s.split_at(4);
+            if !y.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (y.parse::<i16>().unwrap_or(-1), md)
+        }
+        None => return None,
+    };
+
+    if md.len() != 4 || !md.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    Some((md[..2].parse().ok()?, md[2..].parse().ok()?, year))
+}
+
+fn handler() -> Response {
     let url = match cli::require_noempty_utf8_env("BIRTHCAL_CARDS") {
         Err(err) => {
             eprintln!("{}", err);
@@ -40,128 +74,137 @@ fn handler(_: Request) -> Response {
         Ok(url) => Some(url),
     };
 
-    match ureq::get(url.clone()).call() {
+    let data = match http::get(&url) {
         Err(err) => {
             eprintln!("GET {}: {}", url, err);
-            empty_response(502)
+            return empty_response(502);
         }
-        Ok(mut resp) => {
-            let mut urls_by_mdy_name = BTreeMap::new();
-            let mut urls_by_name = BTreeMap::new();
+        Ok(data) => String::from_utf8_lossy(&data).into_owned(),
+    };
 
-            for i in ical::VcardParser::new(BufReader::new(resp.body_mut().as_reader())) {
-                match i {
-                    Err(err) => {
-                        eprintln!("GET {}: {}", url, err);
-                        return empty_response(502);
-                    }
-                    Ok(mut vcard) => match contact_prop(&mut vcard, "FN") {
-                        None => {}
-                        Some(name) => match contact_prop(&mut vcard, "BDAY") {
-                            None => {
-                                let label = contact_prop(&mut vcard, "LABEL");
-                                urls_by_name.insert(name, (contact_prop(&mut vcard, "URL"), label));
-                            }
-                            Some(birthday) => match yyyymmdd.captures(birthday.as_str()) {
-                                None => {
-                                    eprintln!("{} is not like {}", birthday, yyyymmdd);
-                                    return empty_response(502);
-                                }
-                                Some(cap) => {
-                                    let label = contact_prop(&mut vcard, "LABEL");
-                                    urls_by_mdy_name.insert(
-                                        (
-                                            parse::<u8>(&cap, 2).unwrap(),
-                                            parse::<u8>(&cap, 3).unwrap(),
-                                            parse::<i16>(&cap, 1).unwrap_or(-1),
-                                            name,
-                                        ),
-                                        (contact_prop(&mut vcard, "URL"), label),
-                                    );
-                                }
-                            },
-                        },
-                    },
-                }
+    let mut urls_by_mdy_name = BTreeMap::new();
+    let mut urls_by_name = BTreeMap::new();
+
+    for mut vcard in vcard::parse(&data) {
+        let name = match vcard.remove("FN") {
+            None => continue,
+            Some(name) => name,
+        };
+
+        let label = vcard.remove("LABEL");
+        let url = vcard.remove("URL");
+
+        match vcard.remove("BDAY") {
+            None => {
+                urls_by_name.insert(name, (url, label));
             }
-
-            html_response(
-                200,
-                Html::builder()
-                    .body(|body| {
-                        body.table(|table| {
-                            for ((month, day, year, name), (url, label)) in urls_by_mdy_name {
-                                table.table_row(|tr| {
-                                    tr.table_cell(|td| {
-                                        td.text(if year < 0 {
-                                            format!("????-{:02}-{:02}", month, day)
-                                        } else {
-                                            format!("{}-{:02}-{:02}", year, month, day)
-                                        })
-                                    })
-                                    .table_cell(|td| name_cell(td, name, url, &srch))
-                                    .table_cell(|td| label_cell(td, label))
-                                });
-                            }
-
-                            for (name, (url, label)) in urls_by_name {
-                                table.table_row(|tr| {
-                                    tr.table_cell(|td| td.text("?"))
-                                        .table_cell(|td| name_cell(td, name, url, &srch))
-                                        .table_cell(|td| label_cell(td, label))
-                                });
-                            }
-
-                            table
-                        })
-                    })
-                    .build()
-                    .to_string(),
-            )
+            Some(birthday) => match parse_birthday(&birthday) {
+                None => {
+                    eprintln!("{} is not like (--|YYYY)MMDD", birthday);
+                    return empty_response(502);
+                }
+                Some((month, day, year)) => {
+                    urls_by_mdy_name.insert((month, day, year, name), (url, label));
+                }
+            },
         }
     }
-}
 
-fn contact_prop(contact: &mut VcardContact, prop: &'static str) -> Option<String> {
-    match contact.get_property_mut(prop) {
-        None => None,
-        Some(val) => val.value.take(),
+    let mut html =
+        String::from("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><table>");
+
+    for ((month, day, year, name), (url, label)) in urls_by_mdy_name {
+        html.push_str("<tr><td>");
+        if year < 0 {
+            let _ = write!(html, "????-{:02}-{:02}", month, day);
+        } else {
+            let _ = write!(html, "{}-{:02}-{:02}", year, month, day);
+        }
+        html.push_str("</td>");
+        name_cell(&mut html, &name, url, &srch);
+        label_cell(&mut html, label);
+        html.push_str("</tr>");
+    }
+
+    for (name, (url, label)) in urls_by_name {
+        html.push_str("<tr><td>?</td>");
+        name_cell(&mut html, &name, url, &srch);
+        label_cell(&mut html, label);
+        html.push_str("</tr>");
+    }
+
+    html.push_str("</table></body></html>");
+
+    Response {
+        status: 200,
+        body: html,
     }
 }
 
-fn parse<'a, I>(cap: &Captures<'a>, i: usize) -> Result<I, I::Err>
-where
-    I: FromStr,
-{
-    cap.get(i).unwrap().as_str().parse::<I>()
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+
+    out
 }
 
-fn label_cell(td: &mut TableCellBuilder, label: Option<String>) -> &mut TableCellBuilder {
-    match label {
-        Some(label) => td.input(|i| i.type_("text").value(label).readonly("")),
-        None => td,
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{:02X}", b);
+        }
     }
+
+    out
 }
 
-fn name_cell<'a>(
-    td: &'a mut TableCellBuilder,
-    name: String,
-    url: Option<String>,
-    srch: &Option<String>,
-) -> &'a mut TableCellBuilder {
-    match url {
-        Some(url) => td.anchor(|a| a.target("_blank").href(url).text(name)),
-        None => match &srch {
-            Some(url) => td.anchor(|a| {
-                a.target("_blank")
-                    .href(format!(
-                        "{}{}",
-                        url,
-                        utf8_percent_encode(name.as_str(), NON_ALPHANUMERIC)
-                    ))
-                    .text(name)
-            }),
-            None => td.text(name),
-        },
+fn label_cell(html: &mut String, label: Option<String>) {
+    html.push_str("<td>");
+    if let Some(label) = label {
+        let _ = write!(
+            html,
+            "<input type=\"text\" value=\"{}\" readonly=\"\">",
+            escape_html(&label)
+        );
     }
+    html.push_str("</td>");
+}
+
+fn name_cell(html: &mut String, name: &str, url: Option<String>, srch: &Option<String>) {
+    html.push_str("<td>");
+
+    let href = match url {
+        Some(url) => Some(url),
+        None => srch
+            .as_ref()
+            .map(|url| format!("{}{}", url, percent_encode(name))),
+    };
+
+    match href {
+        Some(href) => {
+            let _ = write!(
+                html,
+                "<a target=\"_blank\" href=\"{}\">{}</a>",
+                escape_html(&href),
+                escape_html(name)
+            );
+        }
+        None => html.push_str(&escape_html(name)),
+    }
+
+    html.push_str("</td>");
 }
